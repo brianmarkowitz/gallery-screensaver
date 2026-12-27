@@ -107,6 +107,46 @@ static void navigation(GallerySaverView *saver) {
     puts("Arrow navigation, wrapping, rapid taps, timer reset and missing photos passed.");
 }
 
+// Exercise the WallpaperAgent lifecycle without claiming real keyboard shortcuts.
+@interface SessionProbe : GallerySaverView
+@property(nonatomic) BOOL claimed;
+@end
+@implementation SessionProbe
+- (BOOL)inSaverHost { return YES; }
+- (NSRunningApplication *)playbackEngine { return nil; }
+- (void)registerArrows { self.claimed=YES; }
+- (void)removeShortcuts { _claimed=NO; [super removeShortcuts]; }
+@end
+
+static void sessionTiming(void) {
+    NSRect rect=NSMakeRect(0,0,640,360);
+    NSWindow *window=[[NSWindow alloc] initWithContentRect:rect styleMask:NSWindowStyleMaskBorderless
+                                                   backing:NSBackingStoreBuffered defer:NO];
+    SessionProbe *view=[[SessionProbe alloc] initWithFrame:rect isPreview:NO];
+    window.contentView=view;
+    [view startAnimation];
+    assert(!view.claimed); // pre-rendered in Settings
+    [GallerySaverView sessionStarted:nil];
+    assert(view.claimed);
+    [GallerySaverView sessionEnded:nil];
+    assert(!view.claimed);
+    [view stopAnimation];
+
+    [GallerySaverView sessionStarted:nil]; // before init and before attachment
+    SessionProbe *next=[[SessionProbe alloc] initWithFrame:rect isPreview:NO];
+    [next startAnimation];
+    assert(!next.claimed);
+    window.contentView=next;
+    assert(next.claimed);
+    [GallerySaverView sessionEnded:nil];
+    assert(!next.claimed);
+    [next stopAnimation];
+    [next startAnimation];
+    assert(!next.claimed);
+    [next stopAnimation];
+    puts("Early and late session starts, pre-rendering, dismissal and restart passed.");
+}
+
 int main(void) { @autoreleasepool {
     [NSApplication sharedApplication];
     assert([galleryDirectory().path isEqualToString:NSFileManager.defaultManager.currentDirectoryPath]);
@@ -153,5 +193,6 @@ int main(void) { @autoreleasepool {
     assert(clean(saver));
     puts("Startup, pending load, transient failure, recovery, restart and persistent failure passed.");
     navigation(saver);
+    sessionTiming();
     return 0;
 }}

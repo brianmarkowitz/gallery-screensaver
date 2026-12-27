@@ -37,7 +37,6 @@ static NSArray *galleryList(NSURL *dir, NSString *order) {
     EventHotKeyRef leftKey, rightKey;
     EventHandlerRef shortcutHandler;
     NSRunningApplication *engine;
-    BOOL observingSession;
 }
 @property(nonatomic,copy) NSArray *slides;
 @property(nonatomic,strong) NSImage *current;
@@ -49,6 +48,10 @@ static NSArray *galleryList(NSURL *dir, NSString *order) {
 @property(nonatomic,strong) NSWindow *settingsSheet;
 - (void)step:(NSInteger)direction repeating:(BOOL)repeating;
 @end
+// A single full-screen view owns the shortcuts. The host can reuse its
+// process across sessions, so never keep an old view alive here.
+static __weak GallerySaverView *galleryCandidate;
+static BOOL gallerySessionStarted;
 @implementation GallerySaverView
 - (instancetype)initWithFrame:(NSRect)rect isPreview:(BOOL)preview {
     if ((self=[super initWithFrame:rect isPreview:preview])) {
@@ -70,30 +73,49 @@ static OSStatus galleryArrow(EventHandlerCallRef next, EventRef event, void *con
     [saver step:shortcut.id==1 ? -1 : 1 repeating:NO];
     return noErr;
 }
-static NSArray<NSString *> *gallerySessionEvents(void) {
-    return @[@"com.apple.screensaver.didstart",@"com.apple.screensaver.willstop",
-             @"com.apple.screensaver.didstop",@"com.apple.screensaver.previewdidstop",@"com.apple.screenIsLocked"];
+// WallpaperAgent may announce playback before it creates the view, or
+// pre-render full-size frames in Settings well before the session starts.
++ (void)load {
+    @autoreleasepool {
+        if(![NSProcessInfo.processInfo.processName hasPrefix:@"legacyScreenSaver"]) return;
+        for(NSString *name in @[@"com.apple.screensaver.didstart",@"com.apple.screensaver.willstop",
+                               @"com.apple.screensaver.didstop",@"com.apple.screensaver.previewdidstop",
+                               @"com.apple.screenIsLocked"]) {
+            SEL action=[name isEqual:@"com.apple.screensaver.didstart"] ? @selector(sessionStarted:) : @selector(sessionEnded:);
+            [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:action name:name object:nil
+                                                   suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+        }
+    }
+}
++ (void)sessionStarted:(NSNotification *)note {
+    gallerySessionStarted=YES;
+    [galleryCandidate enableArrowsIfReady];
+}
++ (void)sessionEnded:(NSNotification *)note {
+    gallerySessionStarted=NO;
+    [galleryCandidate removeShortcuts];
 }
 - (void)removeShortcuts {
-    if(!observingSession) return;
-    observingSession=NO;
+    if(galleryCandidate==self) galleryCandidate=nil;
     if(leftKey) { UnregisterEventHotKey(leftKey); leftKey=NULL; }
     if(rightKey) { UnregisterEventHotKey(rightKey); rightKey=NULL; }
     if(shortcutHandler) { RemoveEventHandler(shortcutHandler); shortcutHandler=NULL; }
     engine=nil;
-    for(NSString *name in gallerySessionEvents())
-        [NSDistributedNotificationCenter.defaultCenter removeObserver:self name:name object:nil];
-    [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self name:NSWorkspaceSessionDidResignActiveNotification object:nil];
-    [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self name:NSWorkspaceScreensDidSleepNotification object:nil];
 }
 - (void)dealloc { [self removeShortcuts]; }
-- (void)endShortcuts:(NSNotification *)note { [self removeShortcuts]; }
 - (void)viewWillMoveToWindow:(NSWindow *)window {
     if(!window) [self removeShortcuts];
     [super viewWillMoveToWindow:window];
 }
-- (void)enableArrows:(NSNotification *)note {
-    if(!observingSession || !self.running || self.isPreview || !self.window || shortcutHandler) return;
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    if(self.window && self.running) [self observeSession];
+}
+- (void)enableArrowsIfReady {
+    if(galleryCandidate!=self || !self.running || self.isPreview || !self.window || shortcutHandler) return;
+    if(gallerySessionStarted || (engine && !engine.terminated)) [self registerArrows];
+}
+- (void)registerArrows {
     EventTypeSpec type={kEventClassKeyboard,kEventHotKeyPressed};
     if(InstallApplicationEventHandler(galleryArrow,1,&type,(__bridge void *)self,&shortcutHandler)!=noErr) return;
     if(RegisterEventHotKey(kVK_LeftArrow,0,(EventHotKeyID){'GNav',1},GetApplicationEventTarget(),0,&leftKey) ||
@@ -103,20 +125,25 @@ static NSArray<NSString *> *gallerySessionEvents(void) {
     }
     os_log(OS_LOG_DEFAULT,"Gallery arrow shortcuts ready");
 }
+- (BOOL)inSaverHost {
+    return [NSProcessInfo.processInfo.processName hasPrefix:@"legacyScreenSaver"];
+}
+- (NSRunningApplication *)playbackEngine {
+    if(NSProcessInfo.processInfo.operatingSystemVersion.majorVersion>=14) return nil;
+    return [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.ScreenSaver.Engine"].firstObject;
+}
 - (void)observeSession {
-    if(self.isPreview || ![NSProcessInfo.processInfo.processName hasPrefix:@"legacyScreenSaver"]) return;
-    // Ventura launches an engine for playback. Newer hosts can render full-size
-    // frames in advance and retain the view after dismissal, so wait for didstart.
-    observingSession=YES;
-    for(NSString *name in gallerySessionEvents()) {
-        SEL action=[name isEqual:@"com.apple.screensaver.didstart"] ? @selector(enableArrows:) : @selector(endShortcuts:);
-        [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:action name:name object:nil
-                                               suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
-    }
-    for(NSString *name in @[NSWorkspaceSessionDidResignActiveNotification,NSWorkspaceScreensDidSleepNotification])
-        [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(endShortcuts:) name:name object:nil];
-    engine=[NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.ScreenSaver.Engine"].firstObject;
-    if(engine) [self enableArrows:nil];
+    if(self.isPreview || !self.window || ![self inSaverHost] || galleryCandidate==self) return;
+    static dispatch_once_t once;
+    dispatch_once(&once,^{
+        for(NSString *name in @[NSWorkspaceSessionDidResignActiveNotification,NSWorkspaceScreensDidSleepNotification])
+            [NSWorkspace.sharedWorkspace.notificationCenter addObserver:GallerySaverView.class selector:@selector(sessionEnded:) name:name object:nil];
+    });
+    [galleryCandidate removeShortcuts];
+    galleryCandidate=self;
+    // Ventura runs a dedicated playback engine. Newer systems must signal didstart.
+    engine=[self playbackEngine];
+    [self enableArrowsIfReady];
 }
 
 - (void)startAnimation {
@@ -177,7 +204,7 @@ static NSArray<NSString *> *gallerySessionEvents(void) {
     if(![self directionForKey:event]) [super keyUp:event];
 }
 - (void)animateOneFrame {
-    if(shortcutHandler && (engine.terminated || !self.window)) [self removeShortcuts];
+    if(engine.terminated) [GallerySaverView sessionEnded:nil];
     if(!self.running || self.loading) return;
     BOOL manual=self.pendingSteps!=0 && self.slides.count>0;
     if(!manual && NSProcessInfo.processInfo.systemUptime < self.nextChange) return;
