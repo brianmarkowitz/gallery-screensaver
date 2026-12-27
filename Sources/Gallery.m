@@ -3,6 +3,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <os/log.h>
 #import "Frame.h"
+#import <Carbon/Carbon.h>
 
 static NSURL *galleryDirectory(void) {
 #ifdef GALLERY_TESTING
@@ -32,14 +33,21 @@ static NSArray *galleryList(NSURL *dir, NSString *order) {
     }
     return files;
 }
-@interface GallerySaverView : ScreenSaverView
+@interface GallerySaverView : ScreenSaverView {
+    EventHotKeyRef leftKey, rightKey;
+    EventHandlerRef shortcutHandler;
+    NSRunningApplication *engine;
+    BOOL observingSession;
+}
 @property(nonatomic,copy) NSArray *slides;
 @property(nonatomic,strong) NSImage *current;
 @property(nonatomic,copy) NSDictionary *options;
 @property(nonatomic) NSUInteger index, generation, serial, failedLoads;
 @property(nonatomic) BOOL running, loading;
+@property(nonatomic) NSInteger pendingSteps;
 @property(nonatomic) NSTimeInterval nextChange;
 @property(nonatomic,strong) NSWindow *settingsSheet;
+- (void)step:(NSInteger)direction repeating:(BOOL)repeating;
 @end
 @implementation GallerySaverView
 - (instancetype)initWithFrame:(NSRect)rect isPreview:(BOOL)preview {
@@ -50,9 +58,72 @@ static NSArray *galleryList(NSURL *dir, NSString *order) {
     return self;
 }
 - (BOOL)isOpaque { return YES; }
+
+// The system host can dismiss a saver before its view receives keyDown:.
+// Reserve only these two shortcuts for the lifetime of full-screen playback.
+static OSStatus galleryArrow(EventHandlerCallRef next, EventRef event, void *context) {
+    EventHotKeyID shortcut;
+    if(GetEventParameter(event,kEventParamDirectObject,typeEventHotKeyID,NULL,sizeof(shortcut),NULL,&shortcut)!=noErr ||
+       shortcut.signature!='GNav') return eventNotHandledErr;
+    GallerySaverView *saver=(__bridge GallerySaverView *)context;
+    if(!saver.running || !saver.window || saver.isPreview) return eventNotHandledErr;
+    [saver step:shortcut.id==1 ? -1 : 1 repeating:NO];
+    return noErr;
+}
+static NSArray<NSString *> *gallerySessionEvents(void) {
+    return @[@"com.apple.screensaver.didstart",@"com.apple.screensaver.willstop",
+             @"com.apple.screensaver.didstop",@"com.apple.screensaver.previewdidstop",@"com.apple.screenIsLocked"];
+}
+- (void)removeShortcuts {
+    if(!observingSession) return;
+    observingSession=NO;
+    if(leftKey) { UnregisterEventHotKey(leftKey); leftKey=NULL; }
+    if(rightKey) { UnregisterEventHotKey(rightKey); rightKey=NULL; }
+    if(shortcutHandler) { RemoveEventHandler(shortcutHandler); shortcutHandler=NULL; }
+    engine=nil;
+    for(NSString *name in gallerySessionEvents())
+        [NSDistributedNotificationCenter.defaultCenter removeObserver:self name:name object:nil];
+    [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self name:NSWorkspaceSessionDidResignActiveNotification object:nil];
+    [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self name:NSWorkspaceScreensDidSleepNotification object:nil];
+}
+- (void)dealloc { [self removeShortcuts]; }
+- (void)endShortcuts:(NSNotification *)note { [self removeShortcuts]; }
+- (void)viewWillMoveToWindow:(NSWindow *)window {
+    if(!window) [self removeShortcuts];
+    [super viewWillMoveToWindow:window];
+}
+- (void)enableArrows:(NSNotification *)note {
+    if(!observingSession || !self.running || self.isPreview || !self.window || shortcutHandler) return;
+    EventTypeSpec type={kEventClassKeyboard,kEventHotKeyPressed};
+    if(InstallApplicationEventHandler(galleryArrow,1,&type,(__bridge void *)self,&shortcutHandler)!=noErr) return;
+    if(RegisterEventHotKey(kVK_LeftArrow,0,(EventHotKeyID){'GNav',1},GetApplicationEventTarget(),0,&leftKey) ||
+       RegisterEventHotKey(kVK_RightArrow,0,(EventHotKeyID){'GNav',2},GetApplicationEventTarget(),0,&rightKey)) {
+        [self removeShortcuts];
+        return;
+    }
+    os_log(OS_LOG_DEFAULT,"Gallery arrow shortcuts ready");
+}
+- (void)observeSession {
+    if(self.isPreview || ![NSProcessInfo.processInfo.processName hasPrefix:@"legacyScreenSaver"]) return;
+    // Ventura launches an engine for playback. Newer hosts can render full-size
+    // frames in advance and retain the view after dismissal, so wait for didstart.
+    observingSession=YES;
+    for(NSString *name in gallerySessionEvents()) {
+        SEL action=[name isEqual:@"com.apple.screensaver.didstart"] ? @selector(enableArrows:) : @selector(endShortcuts:);
+        [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:action name:name object:nil
+                                               suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+    }
+    for(NSString *name in @[NSWorkspaceSessionDidResignActiveNotification,NSWorkspaceScreensDidSleepNotification])
+        [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(endShortcuts:) name:name object:nil];
+    engine=[NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.ScreenSaver.Engine"].firstObject;
+    if(engine) [self enableArrows:nil];
+}
+
 - (void)startAnimation {
+    [self removeShortcuts];
     self.generation++;
     self.running=YES;
+    self.pendingSteps=0;
     self.failedLoads=0;
     self.nextChange=0;
     self.loading=NO;
@@ -62,20 +133,56 @@ static NSArray *galleryList(NSURL *dir, NSString *order) {
     self.serial=0;
     self.options=nil;
     [super startAnimation];
+    if(!self.isPreview) [self.window makeFirstResponder:self];
+    [self observeSession];
     [self setNeedsDisplay:YES];
     [self animateOneFrame];
 }
 - (void)stopAnimation {
     self.generation++;
+    [self removeShortcuts];
     self.running=NO;
+    self.pendingSteps=0;
     self.loading=NO;
     self.failedLoads=0;
     [super stopAnimation];
     self.slides=nil;
     self.current=nil;
 }
+// Only handle horizontal arrows in the running saver. Let the host handle
+// all other input, including pointer movement and the normal lock screen.
+- (BOOL)acceptsFirstResponder { return !self.isPreview; }
+- (NSInteger)directionForKey:(NSEvent *)event {
+    if(!self.running || self.isPreview) return 0;
+    if(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption |
+                              NSEventModifierFlagControl | NSEventModifierFlagShift)) return 0;
+    switch(event.keyCode) {
+        case kVK_LeftArrow: return -1;
+        case kVK_RightArrow: return 1;
+        default: return 0;
+    }
+}
+- (void)keyDown:(NSEvent *)event {
+    NSInteger direction=[self directionForKey:event];
+    if(!direction) { [super keyDown:event]; return; }
+    [self step:direction repeating:event.isARepeat];
+}
+- (void)step:(NSInteger)direction repeating:(BOOL)repeating {
+    // Keep quick taps during a decode, without letting auto-repeat build a backlog.
+    if(repeating && self.pendingSteps) return;
+    self.pendingSteps=MAX(-8,MIN(8,self.pendingSteps+direction));
+    [self animateOneFrame];
+}
+- (void)keyUp:(NSEvent *)event {
+    if(![self directionForKey:event]) [super keyUp:event];
+}
 - (void)animateOneFrame {
-    if(!self.running || self.loading || NSProcessInfo.processInfo.systemUptime < self.nextChange) return;
+    if(shortcutHandler && (engine.terminated || !self.window)) [self removeShortcuts];
+    if(!self.running || self.loading) return;
+    BOOL manual=self.pendingSteps!=0 && self.slides.count>0;
+    if(!manual && NSProcessInfo.processInfo.systemUptime < self.nextChange) return;
+    BOOL backwards=manual && self.pendingSteps<0;
+    if(manual) self.pendingSteps+=backwards ? 1 : -1;
     self.loading=YES;
     NSUInteger version=self.generation, start=self.index;
     NSArray *old=self.slides;
@@ -84,12 +191,16 @@ static NSArray *galleryList(NSURL *dir, NSString *order) {
     __weak GallerySaverView *weakSelf=self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
         NSURL *dir=galleryDirectory();
-        id style=galleryJSON([dir URLByAppendingPathComponent:@"style.json"]);
+        id style=manual ? prior : galleryJSON([dir URLByAppendingPathComponent:@"style.json"]);
         NSDictionary *options=[style isKindOfClass:NSDictionary.class]?style:@{};
         NSString *order=options[@"order"]?:@"randomStart";
         NSUInteger pos=start;
         NSArray *items=old;
-        if(!old.count || start>=old.count || ![prior isEqual:options]) {
+        if(manual) {
+            // index points just past the displayed slide. Stay in this deck
+            // across manual wraparound so a shuffled order is reversible.
+            pos=backwards ? (start+old.count-2)%old.count : start%old.count;
+        } else if(!old.count || start>=old.count || ![prior isEqual:options]) {
             items=galleryList(dir,order);
             if(items.count && [order isEqual:@"randomStart"] && !old.count) {
                 NSUInteger offset=arc4random_uniform((uint32_t)items.count);
@@ -104,13 +215,14 @@ static NSArray *galleryList(NSURL *dir, NSString *order) {
         }
         NSImage *photo=nil;
         for(NSUInteger i=0;i<items.count && !photo;i++) { @autoreleasepool {
-            if(pos==items.count)pos=0;
-            NSURL *file=items[pos++];
+            NSURL *file=items[pos];
+            NSUInteger next=pos+1;
+            pos=backwards ? (pos+items.count-1)%items.count : next%items.count;
             CGImageSourceRef src=CGImageSourceCreateWithURL((__bridge CFURLRef)file,NULL);
             if(!src)continue;
             CGImageRef cg=CGImageSourceCreateThumbnailAtIndex(src,0,(__bridge CFDictionaryRef)@{(__bridge NSString*)kCGImageSourceCreateThumbnailFromImageAlways:@YES,(__bridge NSString*)kCGImageSourceCreateThumbnailWithTransform:@YES,(__bridge NSString*)kCGImageSourceThumbnailMaxPixelSize:small?@800:@5120,(__bridge NSString*)kCGImageSourceShouldCacheImmediately:@YES});
             CFRelease(src);
-            if(cg){photo=[[NSImage alloc] initWithCGImage:cg size:NSZeroSize];CGImageRelease(cg);}
+            if(cg){photo=[[NSImage alloc] initWithCGImage:cg size:NSZeroSize];CGImageRelease(cg);pos=next;}
         }}
         dispatch_async(dispatch_get_main_queue(),^{
             GallerySaverView *view=weakSelf;
@@ -119,7 +231,8 @@ static NSArray *galleryList(NSURL *dir, NSString *order) {
             view.index=pos;
             view.slides=photo?items:nil;
             view.options=options;
-            if(view.current && photo && [options[@"fade"] boolValue]){
+            if(manual) [view.layer removeAnimationForKey:@"galleryFade"];
+            if(!manual && view.current && photo && [options[@"fade"] boolValue]){
                 CATransition *fade=[CATransition animation];fade.type=kCATransitionFade;fade.duration=.85;
                 [view.layer addAnimation:fade forKey:@"galleryFade"];
             }
@@ -132,17 +245,19 @@ static NSArray *galleryList(NSURL *dir, NSString *order) {
                 delay=small?5:MAX(5,MIN(3600,seconds));
             } else {
                 // A sync or a waking disk can briefly leave the cache unreadable.
+                view.pendingSteps=0;
                 view.failedLoads++;
                 delay=view.failedLoads<3 ? view.failedLoads : 5;
             }
             view.nextChange=NSProcessInfo.processInfo.systemUptime+delay;
             [view setNeedsDisplay:YES];
+            if(view.pendingSteps) [view animateOneFrame];
         });
     });
 }
 - (void)drawRect:(NSRect)rect {
     NSRect imageRect=galleryDraw(self.current,self.bounds,self.options,self.serial?self.serial-1:0);
-    if(!NSIsEmptyRect(imageRect) && self.serial<=2) {
+    if(!NSIsEmptyRect(imageRect) && self.serial<=3) {
         os_log(OS_LOG_DEFAULT,"Gallery drew slide %lu preview=%d canvas %.0f x %.0f",(unsigned long)self.serial,self.isPreview, NSWidth(self.bounds), NSHeight(self.bounds));
     }
     // macOS can draw this view before startAnimation or after stopAnimation.

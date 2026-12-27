@@ -11,7 +11,7 @@ SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
 export SDKROOT MACOSX_DEPLOYMENT_TARGET=13.0
 swiftc -target "$(uname -m)-apple-macosx13.0" -swift-version 5 Sources/Sources.swift Tests/main.swift -o "$work/sources"
 clang -fobjc-arc -O2 -DGALLERY_TESTING -ISources Tests/startup.m \
-    -framework Cocoa -framework ImageIO -framework QuartzCore -framework ScreenSaver \
+    -framework Cocoa -framework ImageIO -framework QuartzCore -framework Carbon -framework ScreenSaver \
     -o "$work/startup"
 
 cd "$work"

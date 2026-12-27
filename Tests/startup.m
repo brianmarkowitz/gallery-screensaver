@@ -22,6 +22,91 @@ static void settle(GallerySaverView *saver) {
     assert(!saver.loading);
 }
 
+static NSEvent *key(NSEventType type, unichar character, unsigned short code, NSEventModifierFlags flags) {
+    NSString *text=[NSString stringWithCharacters:&character length:1];
+    return [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:flags
+        timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:0 context:nil
+        characters:text charactersIgnoringModifiers:text isARepeat:NO keyCode:code];
+}
+
+// Deliver both halves of an ordinary arrow press directly to the isolated view.
+static void arrow(GallerySaverView *saver, unichar character) {
+    for (int up=0;up<2;up++) {
+        NSEvent *event=key(up ? NSEventTypeKeyUp : NSEventTypeKeyDown,character,
+                           character==NSLeftArrowFunctionKey ? 123 : 124,
+                           NSEventModifierFlagNumericPad | NSEventModifierFlagFunction);
+        if (up) [saver keyUp:event]; else [saver keyDown:event];
+    }
+}
+
+static void expectPhoto(GallerySaverView *saver, NSString *name) {
+    settle(saver);
+    assert(saver.running && saver.current);
+    NSSize expected=[[NSImage alloc] initWithContentsOfFile:name].size;
+    NSSize actual=saver.current.size;
+    assert(expected.width>0 && actual.width>0 && actual.width*expected.height==expected.width*actual.height);
+}
+
+static void navigation(GallerySaverView *saver) {
+    // Print-1 is the landscape fixture from the startup tests. Give each of
+    // the other two a distinct aspect ratio so we check the decoded photo.
+    NSArray *names=@[@"Print-1.jpg",@"Print-2.jpg",@"Print-3.jpg"];
+    for (int i=1;i<=2;i++) {
+        NSBitmapImageRep *bitmap=galleryBitmap(32,32*i);
+        memset(bitmap.bitmapData,255,bitmap.bytesPerRow*bitmap.pixelsHigh);
+        NSData *jpeg=[bitmap representationUsingType:NSBitmapImageFileTypeJPEG properties:@{}];
+        assert([jpeg writeToFile:names[i] atomically:YES]);
+    }
+    NSData *manifest=[NSJSONSerialization dataWithJSONObject:names options:0 error:nil];
+    assert([manifest writeToFile:@"slides.json" atomically:YES]);
+    NSEvent *right=key(NSEventTypeKeyDown,NSRightArrowFunctionKey,124,0);
+    assert(![saver directionForKey:right]); // stopped
+    GallerySaverView *preview=[[GallerySaverView alloc] initWithFrame:saver.bounds isPreview:YES];
+    [preview startAnimation];
+    assert(![preview directionForKey:right]);
+    [preview stopAnimation];
+    for (NSString *order in @[@"ordered",@"reverse",@"shuffle",@"randomStart"]) {
+        NSDictionary *style=@{@"order":order,@"seconds":@60};
+        NSData *settings=[NSJSONSerialization dataWithJSONObject:style options:0 error:nil];
+        assert([settings writeToFile:@"style.json" atomically:YES]);
+        [saver startAnimation];
+        settle(saver);
+        assert(![saver directionForKey:key(NSEventTypeKeyDown,' ',49,0)]);
+        assert(![saver directionForKey:key(NSEventTypeKeyDown,NSUpArrowFunctionKey,126,0)]);
+        assert(![saver directionForKey:key(NSEventTypeKeyDown,NSLeftArrowFunctionKey,123,NSEventModifierFlagShift)]);
+        NSArray *cycle=[saver.slides valueForKey:@"lastPathComponent"];
+        assert(cycle.count==3);
+        if ([order isEqual:@"ordered"]) assert([cycle isEqual:names]);
+        if ([order isEqual:@"reverse"]) assert([cycle isEqual:names.reverseObjectEnumerator.allObjects]);
+        expectPhoto(saver,cycle[0]);
+        saver.nextChange=NSProcessInfo.processInfo.systemUptime+2;
+        arrow(saver,NSLeftArrowFunctionKey);
+        expectPhoto(saver,cycle[2]);
+        assert(saver.nextChange-NSProcessInfo.processInfo.systemUptime>55);
+        arrow(saver,NSRightArrowFunctionKey);
+        expectPhoto(saver,cycle[0]);
+        arrow(saver,NSRightArrowFunctionKey);
+        arrow(saver,NSRightArrowFunctionKey);
+        expectPhoto(saver,cycle[2]);
+        arrow(saver,NSLeftArrowFunctionKey);
+        expectPhoto(saver,cycle[1]);
+        saver.nextChange=0;
+        [saver animateOneFrame];
+        expectPhoto(saver,cycle[2]);
+        [saver stopAnimation];
+    }
+    assert([@"{\"order\":\"ordered\"}" writeToFile:@"style.json" atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    assert([NSFileManager.defaultManager removeItemAtPath:names[1] error:nil]);
+    [saver startAnimation];
+    expectPhoto(saver,names[0]);
+    arrow(saver,NSRightArrowFunctionKey);
+    expectPhoto(saver,names[2]);
+    arrow(saver,NSLeftArrowFunctionKey);
+    expectPhoto(saver,names[0]);
+    [saver stopAnimation];
+    puts("Arrow navigation, wrapping, rapid taps, timer reset and missing photos passed.");
+}
+
 int main(void) { @autoreleasepool {
     [NSApplication sharedApplication];
     assert([galleryDirectory().path isEqualToString:NSFileManager.defaultManager.currentDirectoryPath]);
@@ -67,5 +152,6 @@ int main(void) { @autoreleasepool {
     [saver stopAnimation];
     assert(clean(saver));
     puts("Startup, pending load, transient failure, recovery, restart and persistent failure passed.");
+    navigation(saver);
     return 0;
 }}

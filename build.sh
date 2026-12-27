@@ -19,7 +19,7 @@ cp Sources/Saver.plist "$saver/Contents/Info.plist"
 src="$PWD/Sources"
 (cd "$out"; xcrun swift "$src/Art.swift"; iconutil -c icns Gallery.iconset -o "$app/Contents/Resources/Gallery.icns")
 xcrun clang -target "$target" -O2 -Wall -fobjc-arc -bundle Sources/Gallery.m \
-    -framework ScreenSaver -framework Cocoa -framework QuartzCore -framework ImageIO \
+    -framework Carbon -framework ScreenSaver -framework Cocoa -framework QuartzCore -framework ImageIO \
     -o "$saver/Contents/MacOS/Gallery"
 xcrun clang -target "$target" -O2 -Wall -fobjc-arc -c Sources/Bridge.m -o "$out/Bridge.o"
 xcrun swiftc -swift-version 5 -target "$target" -import-objc-header Sources/Bridge.h \

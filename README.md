@@ -30,6 +30,12 @@ The installer registers a per-user background refresh job and opens **Gallery Se
 
 To edit the slideshow later, open **Gallery Settings** from Spotlight or your Applications folder. The small System Settings preview changes every five seconds. Full-screen playback uses your chosen interval.
 
+## Browse while the screen saver runs
+
+Press **←** for the previous photo or **→** for the next. The arrows wrap around the current order, including a shuffled set. Each change restarts the display timer. Move the mouse or press another key to leave the saver.
+
+Gallery temporarily registers the two arrow shortcuts during full-screen playback. The small System Settings preview leaves the keyboard alone. macOS handles dismissal and password prompts. If the Mac is locked or the host prevents shortcut registration, an arrow may wake the Mac instead. The editor’s **Full screen** preview also supports the arrows and keeps its Space shortcut for pause and play.
+
 ## Choose individual pictures
 
 In **Gallery Settings → Photos**, click **Photos…** under **Individual photos**. Drag **Size** to the right for larger pictures. The grid ranges from seven photos across to one and remembers your setting.
