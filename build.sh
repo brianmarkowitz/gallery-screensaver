@@ -2,7 +2,9 @@
 # Compile on the destination Mac so the bundles match its architecture.
 set -euo pipefail
 cd "$(dirname "$0")"
-export MACOSX_DEPLOYMENT_TARGET=13.0
+# Select the macOS SDK explicitly when Xcode and Command Line Tools differ.
+SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+export SDKROOT MACOSX_DEPLOYMENT_TARGET=13.0
 arch=$(uname -m)
 if [[ $(sysctl -n hw.optional.arm64 2>/dev/null || true) == 1 ]]; then arch=arm64; fi
 target="$arch-apple-macosx13.0"

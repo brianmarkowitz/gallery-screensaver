@@ -11,6 +11,8 @@ Gallery turns your Mac into a rotating display of framed photographs. Choose App
 
 Use macOS 13 or later and Apple's Command Line Tools or Xcode. Run the following commands in Terminal on the Mac that will display the photos. Use your normal account. The build targets the local Mac's Intel or Apple silicon architecture and signs both bundles locally.
 
+The build and tests have run on Intel with macOS Ventura 13.7.8 and Apple silicon with macOS 27.3. Both use the same source.
+
 ~~~sh
 git clone https://github.com/brianmarkowitz/gallery-screensaver.git
 cd gallery-screensaver
