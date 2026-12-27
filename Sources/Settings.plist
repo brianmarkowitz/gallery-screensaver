@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>Gallery Settings</string>
+	<key>CFBundleExecutable</key>
+	<string>GallerySettings</string>
+	<key>CFBundleIconFile</key>
+	<string>Gallery.icns</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.brianmarkowitz.gallery.settings</string>
+	<key>CFBundleName</key>
+	<string>Gallery Settings</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>2.1</string>
+	<key>CFBundleVersion</key>
+	<string>4</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Browse albums and prepare copies of your selected pictures for the Gallery screen saver. Originals stay unchanged.</string>
+</dict>
+</plist>

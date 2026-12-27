@@ -1,0 +1,15 @@
+/build/
+.DS_Store
+*.app/
+*.saver/
+*.icns
+*.iconset/
+*.o
+*.log
+*.jpg
+*.heic
+*.png
+*.zip
+.sources.json
+slides.json
+style.json
