@@ -26,6 +26,367 @@ private struct PhotoSheet: NSViewControllerRepresentable {
     func updateNSViewController(_ controller: PHPickerViewController, context: Context) {}
 }
 
+// Keep the full library in PhotoKit. Only visible cells request image data.
+private final class PhotoSurface: NSView {
+    private let picture = NSImageView()
+    private let placeholder = NSTextField(labelWithString: "Loading…")
+    private var request: PHImageRequestID?
+    private var token = UUID()
+    private var key = ""
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.masksToBounds = true
+        picture.imageScaling = .scaleProportionallyUpOrDown
+        placeholder.alignment = .center
+        placeholder.textColor = .secondaryLabelColor
+        placeholder.font = .systemFont(ofSize: 12)
+        addSubview(placeholder)
+        addSubview(picture)
+    }
+    required init?(coder: NSCoder) { fatalError("Programmatic view") }
+    override func layout() {
+        super.layout()
+        layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+        picture.frame = bounds
+        placeholder.frame = NSRect(x: 0, y: bounds.midY - 9, width: bounds.width, height: 18)
+    }
+    func clear() {
+        token = UUID()
+        if let request { PHImageManager.default().cancelImageRequest(request) }
+        request = nil
+        picture.image = nil
+        key = ""
+    }
+    deinit { if let request { PHImageManager.default().cancelImageRequest(request) } }
+    func show(_ asset: PHAsset, pixels: Int) {
+        let next = "\(asset.localIdentifier)-\(pixels)"
+        guard next != key else { return }
+        let previous = key.hasPrefix(asset.localIdentifier + "-") ? picture.image : nil
+        clear()
+        picture.image = previous
+        key = next
+        placeholder.isHidden = previous != nil
+        placeholder.stringValue = "Loading…"
+        let ticket = token
+        let options = PHImageRequestOptions()
+        options.isNetworkAccessAllowed = true
+        options.deliveryMode = .opportunistic
+        options.resizeMode = .fast
+        let size = CGSize(width: pixels, height: pixels)
+        request = PHImageManager.default().requestImage(for: asset, targetSize: size, contentMode: .aspectFit, options: options) { [weak self] image, info in
+            DispatchQueue.main.async {
+                guard let self, self.token == ticket else { return }
+                if let image {
+                    self.picture.image = image
+                    self.placeholder.isHidden = true
+                } else if self.picture.image == nil {
+                    self.placeholder.stringValue = "Unavailable"
+                }
+            }
+        }
+    }
+}
+
+private final class LibraryCell: NSCollectionViewItem {
+    static let reuse = NSUserInterfaceItemIdentifier("GalleryPhoto")
+    let surface = PhotoSurface()
+    private let toggle = NSButton()
+    private let badge = NSImageView()
+    private let zoom = NSButton()
+    var choose: (() -> Void)?
+    var enlarge: (() -> Void)?
+    var identifierForPhoto = ""
+    override func loadView() {
+        view = surface
+        toggle.isBordered = false
+        toggle.title = ""
+        toggle.target = self
+        toggle.action = #selector(selectPhoto)
+        toggle.setButtonType(.momentaryChange)
+        zoom.image = NSImage(systemSymbolName: "plus.magnifyingglass", accessibilityDescription: "Preview photo")
+        zoom.title = ""
+        zoom.isBordered = false
+        zoom.setAccessibilityLabel("Preview photo")
+        zoom.toolTip = "Preview photo"
+        zoom.contentTintColor = .white
+        zoom.target = self
+        zoom.action = #selector(previewPhoto)
+        for overlay in [badge, zoom] as [NSView] {
+            overlay.wantsLayer = true
+            overlay.layer?.cornerRadius = 14
+            overlay.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.58).cgColor
+            overlay.translatesAutoresizingMaskIntoConstraints = false
+        }
+        surface.addSubview(badge)
+        surface.addSubview(toggle)
+        surface.addSubview(zoom)
+        toggle.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            toggle.leftAnchor.constraint(equalTo: surface.leftAnchor),
+            toggle.rightAnchor.constraint(equalTo: surface.rightAnchor),
+            toggle.topAnchor.constraint(equalTo: surface.topAnchor),
+            toggle.bottomAnchor.constraint(equalTo: surface.bottomAnchor),
+            badge.widthAnchor.constraint(equalToConstant: 28), badge.heightAnchor.constraint(equalToConstant: 28),
+            badge.trailingAnchor.constraint(equalTo: surface.trailingAnchor, constant: -7),
+            badge.topAnchor.constraint(equalTo: surface.topAnchor, constant: 7),
+            zoom.widthAnchor.constraint(equalToConstant: 28), zoom.heightAnchor.constraint(equalToConstant: 28),
+            zoom.bottomAnchor.constraint(equalTo: surface.bottomAnchor, constant: -7),
+            zoom.trailingAnchor.constraint(equalTo: badge.trailingAnchor)
+        ])
+    }
+    @objc private func selectPhoto() { choose?() }
+    @objc private func previewPhoto() { enlarge?() }
+    func mark(_ selected: Bool) {
+        let label = selected ? "Deselect photo" : "Select photo"
+        toggle.setAccessibilityLabel(label)
+        toggle.toolTip = label
+        badge.contentTintColor = .white
+        badge.image = NSImage(systemSymbolName: selected ? "checkmark" : "circle", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 16, weight: .semibold))
+        badge.layer?.backgroundColor = (selected ? NSColor.controlAccentColor : NSColor.black.withAlphaComponent(0.58)).cgColor
+        surface.layer?.borderColor = NSColor.controlAccentColor.cgColor
+        surface.layer?.borderWidth = selected ? 3 : 0
+    }
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        surface.clear()
+        choose = nil
+        enlarge = nil
+    }
+}
+
+private struct LibraryGrid: NSViewRepresentable {
+    let items: PHFetchResult<PHAsset>
+    let columns: Int
+    let selected: Set<String>
+    let toggle: (String) -> Void
+    let preview: (Int) -> Void
+    let anchor: Int
+    final class Coordinator: NSObject, NSCollectionViewDataSource {
+        var owner: LibraryGrid
+        let layout = NSCollectionViewFlowLayout()
+        let grid = NSCollectionView()
+        var pixels = 640
+        init(_ owner: LibraryGrid) { self.owner = owner }
+        func collectionView(_ cv: NSCollectionView, numberOfItemsInSection section: Int) -> Int { owner.items.count }
+        func collectionView(_ cv: NSCollectionView, itemForRepresentedObjectAt path: IndexPath) -> NSCollectionViewItem {
+            let cell = cv.makeItem(withIdentifier: LibraryCell.reuse, for: path) as! LibraryCell
+            let asset = owner.items.object(at: path.item)
+            let id = asset.localIdentifier
+            cell.identifierForPhoto = id
+            cell.surface.show(asset, pixels: pixels)
+            cell.mark(owner.selected.contains(id))
+            cell.choose = { [weak self] in self?.owner.toggle(id) }
+            cell.enlarge = { [weak self] in self?.owner.preview(path.item) }
+            return cell
+        }
+        func collectionView(_ cv: NSCollectionView, didEndDisplaying item: NSCollectionViewItem, forRepresentedObjectAt path: IndexPath) {
+            (item as? LibraryCell)?.surface.clear()
+        }
+        func resize(_ scroll: NSScrollView, focus: Int) {
+            // Account for a non-overlay vertical scrollbar before the first layout.
+            let gutter = NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
+            let width = max(200, min(scroll.contentSize.width, scroll.bounds.width - gutter))
+            let n = CGFloat(owner.columns)
+            let cell = floor((width - 25 - (n - 1) * 10) / n)
+            let height = min(432, floor(cell * 0.9))
+            layout.itemSize = NSSize(width: cell, height: height)
+            pixels = Int(min(2048, max(320, ceil(cell * 2))))
+            grid.reloadData()
+            grid.layoutSubtreeIfNeeded()
+            if focus > 0 && focus < owner.items.count {
+                // SwiftUI attaches the scroll view after makeNSView returns.
+                // Restore the previewed photo once the viewport has its final size.
+                DispatchQueue.main.async { [weak self, weak scroll] in
+                    guard let self, let scroll, focus < self.owner.items.count else { return }
+                    scroll.layoutSubtreeIfNeeded()
+                    self.grid.layoutSubtreeIfNeeded()
+                    self.grid.scrollToItems(at: [IndexPath(item: focus, section: 0)], scrollPosition: .centeredVertically)
+                }
+            } else {
+                grid.scroll(NSPoint.zero)
+            }
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeNSView(context: Context) -> NSScrollView {
+        let c = context.coordinator
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 900, height: 434))
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = false
+        scroll.drawsBackground = false
+        c.layout.sectionInset = NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
+        c.layout.minimumLineSpacing = 10
+        c.layout.minimumInteritemSpacing = 10
+        c.grid.collectionViewLayout = c.layout
+        c.grid.register(LibraryCell.self, forItemWithIdentifier: LibraryCell.reuse)
+        c.grid.backgroundColors = [.clear]
+        c.grid.dataSource = c
+        c.grid.delegate = c
+        c.grid.isSelectable = false
+        c.grid.frame = scroll.contentView.bounds
+        c.grid.autoresizingMask = [.width]
+        scroll.documentView = c.grid
+        c.resize(scroll, focus: anchor)
+        return scroll
+    }
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        let c = context.coordinator
+        let prior = c.owner
+        c.owner = self
+        if prior.items !== items {
+            c.resize(scroll, focus: 0)
+        } else if prior.columns != columns {
+            let center = NSPoint(x: c.grid.visibleRect.midX, y: c.grid.visibleRect.midY)
+            let visible = c.grid.indexPathsForVisibleItems()
+            let focus = c.grid.indexPathForItem(at: center)?.item ?? visible.sorted().dropFirst(visible.count/2).first?.item ?? 0
+            c.resize(scroll, focus: c.grid.visibleRect.minY <= 1 ? 0 : focus)
+        } else if prior.selected != selected {
+            for case let cell as LibraryCell in c.grid.visibleItems() {
+                cell.mark(selected.contains(cell.identifierForPhoto))
+            }
+        }
+    }
+}
+extension LibraryGrid.Coordinator: NSCollectionViewDelegate {}
+
+private struct LargePhoto: NSViewRepresentable {
+    let asset: PHAsset
+    func makeNSView(context: Context) -> PhotoSurface { PhotoSurface() }
+    func updateNSView(_ view: PhotoSurface, context: Context) { view.show(asset, pixels: 2048) }
+}
+
+struct IndividualPhotoPicker: View {
+    let albums: [Choice]
+    let picked: ([String]) -> Void
+    let cancel: () -> Void
+    @AppStorage("GalleryIndividualZoom") private var zoom = 5.0
+    @State private var album = ""
+    @State private var items: PHFetchResult<PHAsset>?
+    @State private var selection: [String] = []
+    @State private var previewIndex: Int?
+    @State private var anchor = 0
+    @State private var searchSheet = false
+
+    private func load() {
+        let id = album
+        items = nil
+        anchor = 0
+        previewIndex = nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            let options = PHFetchOptions()
+            options.includeHiddenAssets = false
+            options.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
+            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+            let result: PHFetchResult<PHAsset>
+            if id.isEmpty {
+                result = PHAsset.fetchAssets(with: options)
+            } else if let group = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject {
+                result = PHAsset.fetchAssets(in: group, options: options)
+            } else {
+                result = PHAsset.fetchAssets(withLocalIdentifiers: [], options: nil)
+            }
+            DispatchQueue.main.async { if album == id { items = result } }
+        }
+    }
+    private func toggle(_ id: String) {
+        if let index = selection.firstIndex(of: id) { selection.remove(at: index) }
+        else { selection.append(id) }
+    }
+    private func back() { anchor = previewIndex ?? 0; previewIndex = nil }
+    private func step(_ delta: Int) {
+        guard let index = previewIndex, let items, (0..<items.count).contains(index + delta) else { return }
+        previewIndex = index + delta
+    }
+    private var toolbar: some View {
+        HStack(spacing: 12) {
+            Text("Add photos").font(.title2.bold())
+            Picker("Album", selection: $album) {
+                Text("All photos").tag("")
+                ForEach(albums) { choice in Text(choice.name).tag(choice.id) }
+            }.labelsHidden().frame(width: 200)
+            Spacer()
+            HStack(spacing: 8) {
+                Text("Size").foregroundColor(.primary)
+                Image(systemName: "square.grid.3x3.fill")
+                Slider(value: $zoom, in: 1...7, step: 1).frame(width: 154).accessibilityLabel("Photo size")
+                Image(systemName: "photo")
+            }.help("Drag right for larger photos").foregroundColor(.secondary)
+            Button("Search Photos…") { searchSheet = true }.help("Open the system photo picker for search")
+        }
+    }
+    private func detail(_ result: PHFetchResult<PHAsset>, _ index: Int) -> some View {
+        let asset = result.object(at: index)
+        let chosen = selection.contains(asset.localIdentifier)
+        return VStack(spacing: 10) {
+            HStack {
+                Button { back() } label: { Label("Grid", systemImage: "chevron.left") }
+                Spacer()
+                Button { step(-1) } label: { Image(systemName: "chevron.left") }.disabled(index == 0).help("Previous photo")
+                Text("\(index+1) of \(result.count)").monospacedDigit().frame(minWidth: 100)
+                Button { step(1) } label: { Image(systemName: "chevron.right") }.disabled(index+1 == result.count).help("Next photo")
+                Spacer()
+                Button(chosen ? "Deselect photo" : "Select photo") { toggle(asset.localIdentifier) }
+                    .keyboardShortcut(.space, modifiers: [])
+            }
+            LargePhoto(asset: asset)
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(chosen ? Color.accentColor : .clear,lineWidth: 3))
+                .contentShape(Rectangle()).onTapGesture { toggle(asset.localIdentifier) }
+        }.padding(.horizontal, 16)
+        .onMoveCommand { direction in
+            if direction == .left { step(-1) }
+            if direction == .right { step(1) }
+        }
+    }
+    var body: some View {
+        VStack(spacing: 0) {
+            if let items, let previewIndex {
+                detail(items, previewIndex).padding(.vertical, 12)
+            } else {
+                toolbar.padding(.horizontal, 16).frame(height: 54)
+                Divider()
+                if let items {
+                    if items.count > 0 {
+                        LibraryGrid(items: items, columns: 8 - Int(zoom), selected: Set(selection),
+                                    toggle: toggle, preview: { previewIndex = $0 }, anchor: anchor)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        Text("No photos in this selection.").foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                } else {
+                    ProgressView().frame(maxWidth: .infinity,maxHeight: .infinity)
+                }
+            }
+            Divider()
+            HStack(spacing: 12) {
+                Text("\(selection.count) selected").font(.headline).monospacedDigit()
+                if previewIndex == nil {
+                    Text("Click to select. Use the magnifier to see one photo.").foregroundColor(.secondary)
+                }
+                Spacer()
+                Button("Cancel") { cancel() }
+                Button(selection.count == 1 ? "Add 1 photo" : "Add \(selection.count) photos") { picked(selection) }
+                    .keyboardShortcut(.defaultAction).disabled(selection.isEmpty)
+            }.padding(16)
+        }
+        .frame(width: 900, height: 572)
+        .onExitCommand { if previewIndex != nil { back() } else { cancel() } }
+        .onAppear(perform: load)
+        .onChange(of: album) { _ in load() }
+        .sheet(isPresented: $searchSheet) {
+            PhotoSheet { ids in
+                searchSheet = false
+                var known = Set(selection)
+                for id in ids where known.insert(id).inserted { selection.append(id) }
+            }.frame(width: 760, height: 500)
+        }
+    }
+}
+
 private final class BrowserData: ObservableObject {
     @Published var albums: [Choice] = []
     @Published var pictures: [Picture] = []
@@ -420,10 +781,10 @@ struct PhotoEditor: View {
                 if data.access != PHPhotoLibrary.authorizationStatus(for: .readWrite) { data.reload(inputs) }
             }
             .sheet(isPresented: $showPicker) {
-                PhotoSheet { ids in
+                IndividualPhotoPicker(albums: data.albums, picked: { ids in
                     showPicker = false
                     add(ids, to: \.assets)
-                }.frame(width: 760, height: 500)
+                }, cancel: { showPicker = false })
             }
     }
 }

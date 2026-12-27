@@ -30,6 +30,14 @@ The installer registers a per-user background refresh job and opens **Gallery Se
 
 To edit the slideshow later, open **Gallery Settings** from Spotlight or your Applications folder. The small System Settings preview changes every five seconds. Full-screen playback uses your chosen interval.
 
+## Choose individual pictures
+
+In **Gallery Settings → Photos**, click **Photos…** under **Individual photos**. Drag **Size** to the right for larger pictures. The grid ranges from seven photos across to one and remembers your setting.
+
+Click a picture to select it, or click its magnifying glass for a large, uncropped preview. Use the arrows to browse and **Select photo** to pick one. Click **Grid** to return. Your picks stay selected as you switch albums. **Search Photos…** opens Apple’s picker and adds its results to your current picks.
+
+Click **Add** to bring your picks into the editor, then **Save Changes** to apply them. **Cancel** discards the picks from this visit.
+
 ## Optional first-run setup
 
 To initialize a fresh installation with a single album, run the installer with the editor closed and pass the album name at launch. macOS will ask for Photos access. Gallery only saves this initial selection if exactly one nonempty album matches and there is no existing selection.
@@ -41,7 +49,7 @@ open "$HOME/Applications/Gallery Settings.app" --args --album "Vacation"
 
 ## Local storage and refresh
 
-The editor creates a private folder at ~/Pictures/Gallery Screen Saver containing display-sized JPEGs, source references, settings, and a playback list. The screen saver reads that list. The selection starts empty. Gallery does not upload pictures or contact an external service. Apple Photos may download selected images from iCloud.
+The editor creates a private folder at ~/Pictures/Gallery Screen Saver containing display-sized JPEGs, source references, settings, and a playback list. The screen saver reads that list. The selection starts empty. Gallery does not upload pictures or contact an external service. Apple Photos may download images from iCloud for previews and playback.
 
 A LaunchAgent refreshes saved sources at login and about every ten minutes while signed in. Changes take effect the next time the screen saver starts. If a source is unavailable, prior copies can remain visible until the next successful refresh. Reconnect external drives or remove unavailable sources in the editor. Keep sensitive pictures out of any slideshow that others can see.
 
